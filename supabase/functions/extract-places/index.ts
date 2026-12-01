@@ -1718,17 +1718,34 @@ async function tencentPlaceSearch(query: string): Promise<FindPlaceCandidate[]> 
 }
 
 // 장소 검색 진입점: TENCENT_KEY가 있으면 텐센트를 먼저 부르고,
-// 결과가 없을 때만 Baidu로 넘어간다. Baidu는 일시 오류·차단에
-// 대비해 짧게 한 번 재시도한다.
+// 결과가 없을 때만 Baidu로 넘어간다. 텐센트 하루 한도가 작아서
+// (개발자 정보 등록 전에는 특히) 같은 쿼리는 함수 인스턴스
+// 메모리에 10분 캐시해 반복 호출을 줄인다. Baidu는 봇 차단
+// (recaptcha)이면 재시도해도 소용없어 한 번만 부르고, 그 외
+// 빈 결과일 때만 짧게 한 번 재시도한다.
+const placeSearchCache = new Map<string, { at: number; hits: FindPlaceCandidate[] }>();
+const PLACE_SEARCH_CACHE_MS = 10 * 60 * 1000;
+
 async function placeSearch(query: string): Promise<FindPlaceCandidate[]> {
-  if (Deno.env.get("TENCENT_KEY")?.trim()) {
-    const hits = await tencentPlaceSearch(query);
-    if (hits.length > 0) return hits;
+  const cached = placeSearchCache.get(query);
+  if (cached && Date.now() - cached.at < PLACE_SEARCH_CACHE_MS) {
+    return cached.hits;
   }
-  let hits = await baiduPlaceSearch(query);
+  let hits: FindPlaceCandidate[] = [];
+  if (Deno.env.get("TENCENT_KEY")?.trim()) {
+    hits = await tencentPlaceSearch(query);
+  }
   if (hits.length === 0) {
-    await new Promise((r) => setTimeout(r, 600));
     hits = await baiduPlaceSearch(query);
+    const blocked =
+      (lastBaiduDiag as { recaptcha?: boolean } | null)?.recaptcha === true;
+    if (hits.length === 0 && !blocked) {
+      await new Promise((r) => setTimeout(r, 600));
+      hits = await baiduPlaceSearch(query);
+    }
+  }
+  if (hits.length > 0) {
+    placeSearchCache.set(query, { at: Date.now(), hits });
   }
   return hits;
 }
@@ -1746,6 +1763,8 @@ async function findPlaces(queries: string[]): Promise<FindPlaceCandidate[]> {
       seen.add(key);
       out.push(h);
     }
+    // 후보가 충분히 모이면 나머지 쿼리는 부르지 않는다(호출 절약).
+    if (out.length >= 8) break;
   }
   return out;
 }
