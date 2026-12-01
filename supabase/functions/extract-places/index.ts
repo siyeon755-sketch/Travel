@@ -2274,6 +2274,10 @@ async function resolvePlaceCore(name, city, suggest, search) {
   return {
     ok: false,
     reason: "제안받은 현지 이름으로 실제 장소를 확인하지 못했어요.",
+    // 진단용: AI가 어떤 현지 이름을 제안했는지 남긴다. 검증이
+    // 왜 실패했는지(제안 자체가 틀렸는지, 검색·일치 판정에서
+    // 떨어졌는지)를 눈으로 구분하기 위해서다.
+    tried: allSuggestions.map((s) => s.local_name),
   };
 }
 
