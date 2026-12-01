@@ -2106,7 +2106,17 @@ function poiNameMatchesSuggestion(poi, suggestion) {
   if (poiCore.includes(sugCore) || sugCore.includes(poiCore)) return true;
   const prefix = commonPrefixLength(poiCore, sugCore);
   const shorter = Math.min(poiCore.length, sugCore.length);
-  return prefix >= 2 && prefix * 2 >= shorter;
+  if (!(prefix >= 2 && prefix * 2 >= shorter)) return false;
+  // 접두만으로 인정할 때는 업종 글자가 겹치는지 한 번 더 본다.
+  // 제안에 한자가 2자 이상 있으면 POI 이름에도 그 한자가 하나는
+  // 있어야 한다. 영문 앞부분만 같은 다른 브랜드(예: 제안
+  // "CHARLIE TOWN红茶公司" vs POI "CHARLIE'S 粉红汉堡")를 거른다.
+  const sugCjk = sugCore.replace(/[^一-鿿]/g, "");
+  if (sugCjk.length >= 2) {
+    const poiCjk = poiCore.replace(/[^一-鿿]/g, "");
+    if (![...sugCjk].some((ch) => poiCjk.includes(ch))) return false;
+  }
+  return true;
 }
 
 // 주소 일치: POI 주소에 제안 주소의 도로명+번지 토큰이 들어 있으면 일치.
