@@ -1601,6 +1601,10 @@ async function baiduPlaceSearch(query: string): Promise<FindPlaceCandidate[]> {
     if (rows.length === 0 && data.result?.anti_session?.need_recaptcha) {
       console.log(`baiduPlaceSearch: recaptcha block query=${query}`);
     }
+    lastBaiduDiag = {
+      rows: rows.length,
+      recaptcha: !!data.result?.anti_session?.need_recaptcha,
+    };
     const out: FindPlaceCandidate[] = [];
     for (const r of rows) {
       if (!r || typeof r !== "object") continue;
@@ -1639,9 +1643,18 @@ const TENCENT_CITY_NAMES = [
   "张家界", "黄山", "敦煌",
 ];
 
+// 진단용: 마지막 텐센트·바이두 호출 결과를 모듈 변수에 남겨
+// find-places 응답의 diag로 실어 보낸다. 앱은 모르는 필드를
+// 무시하므로 화면에는 영향이 없다.
+let lastTencentDiag: unknown = null;
+let lastBaiduDiag: unknown = null;
+
 async function tencentPlaceSearch(query: string): Promise<FindPlaceCandidate[]> {
   const key = Deno.env.get("TENCENT_KEY")?.trim() ?? "";
-  if (!key) return [];
+  if (!key) {
+    lastTencentDiag = { skipped: "no_key" };
+    return [];
+  }
   const city = TENCENT_CITY_NAMES.find((c) => query.includes(c)) ?? "上海";
   const keyword = query.replace(city, "").trim() || query;
   const controller = new AbortController();
@@ -1665,8 +1678,20 @@ async function tencentPlaceSearch(query: string): Promise<FindPlaceCandidate[]> 
       console.log(
         `tencentPlaceSearch: status=${String(data.status)} message=${String(data.message ?? "")} query=${query}`,
       );
+      lastTencentDiag = {
+        status: data.status ?? null,
+        message: String(data.message ?? ""),
+        keyword,
+        city,
+      };
       return [];
     }
+    lastTencentDiag = {
+      status: 0,
+      count: Array.isArray(data.data) ? data.data.length : 0,
+      keyword,
+      city,
+    };
     const rows = Array.isArray(data.data) ? data.data : [];
     const out: FindPlaceCandidate[] = [];
     for (const r of rows) {
@@ -2605,12 +2630,18 @@ Deno.serve(async (req: Request) => {
         400,
       );
     }
+    lastTencentDiag = null;
+    lastBaiduDiag = null;
     const found = await findPlaces(queries);
     // 돌려주기 전에 영어 이름(name_en)과 한국어 이름(name_ko)을
     // 배치 번역으로 붙인다. 번역 실패 시에는 두 필드 없이 기존과
     // 동일하게 반환된다.
     const candidates = await addEnglishNames(found);
-    return jsonResponse({ ok: true, candidates });
+    return jsonResponse({
+      ok: true,
+      candidates,
+      diag: { tencent: lastTencentDiag, baidu: lastBaiduDiag },
+    });
   }
 
   // 이름 해석 모드: action이 "resolve-place"면 한글 이름만으로
