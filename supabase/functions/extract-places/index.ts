@@ -1566,7 +1566,7 @@ type FindPlaceCandidate = {
   address: string;
   lat: number;
   lng: number;
-  source: "baidu";
+  source: "baidu" | "tencent";
 };
 
 // Baidu 공개 웹 검색 1회. 실패하면 빈 배열을 돌려준다(호출부가
@@ -1587,9 +1587,20 @@ async function baiduPlaceSearch(query: string): Promise<FindPlaceCandidate[]> {
         Accept: "application/json",
       },
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { content?: unknown };
+    if (!res.ok) {
+      console.log(`baiduPlaceSearch: HTTP ${res.status} query=${query}`);
+      return [];
+    }
+    const data = (await res.json()) as {
+      content?: unknown;
+      result?: { anti_session?: { need_recaptcha?: unknown } };
+    };
     const rows = Array.isArray(data.content) ? data.content : [];
+    // 봇 차단(recaptcha 요구)이면 결과가 조용히 비어 돌아온다.
+    // 다음 진단 때 차단과 단순 무결과를 구분할 수 있게 남긴다.
+    if (rows.length === 0 && data.result?.anti_session?.need_recaptcha) {
+      console.log(`baiduPlaceSearch: recaptcha block query=${query}`);
+    }
     const out: FindPlaceCandidate[] = [];
     for (const r of rows) {
       if (!r || typeof r !== "object") continue;
@@ -1611,13 +1622,99 @@ async function baiduPlaceSearch(query: string): Promise<FindPlaceCandidate[]> {
   }
 }
 
+// === 텐센트 지도 장소 검색 (공식 WebService API) ===
+// Baidu 웹 검색은 봇 차단(recaptcha)에 걸리면 조용히 빈 결과가
+// 돌아와서, TENCENT_KEY 비밀값이 있으면 텐센트를 먼저 쓴다.
+// 쿼리는 "이름 도시" 형태(예: "滇牛火锅 上海")로 들어오므로,
+// 도시명을 떼어 keyword와 boundary=region(도시,1)로 나눈다.
+// 좌표는 GCJ-02라 gcj02ToWgs84로 변환한다(Baidu의 BD-09 변환은
+// 쓰지 않는다). 키가 없거나 실패하면 빈 배열을 돌려준다.
+
+const TENCENT_CITY_NAMES = [
+  "上海", "北京", "天津", "重庆", "广州", "深圳", "成都", "杭州",
+  "南京", "苏州", "西安", "武汉", "长沙", "郑州", "青岛", "大连",
+  "厦门", "昆明", "大理", "丽江", "桂林", "三亚", "海口", "哈尔滨",
+  "沈阳", "长春", "石家庄", "太原", "合肥", "福州", "南昌", "贵阳",
+  "南宁", "兰州", "银川", "西宁", "乌鲁木齐", "拉萨", "呼和浩特",
+  "张家界", "黄山", "敦煌",
+];
+
+async function tencentPlaceSearch(query: string): Promise<FindPlaceCandidate[]> {
+  const key = Deno.env.get("TENCENT_KEY")?.trim() ?? "";
+  if (!key) return [];
+  const city = TENCENT_CITY_NAMES.find((c) => query.includes(c)) ?? "上海";
+  const keyword = query.replace(city, "").trim() || query;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const url = "https://apis.map.qq.com/ws/place/v1/search" +
+      `?keyword=${encodeURIComponent(keyword)}` +
+      `&boundary=${encodeURIComponent(`region(${city},1)`)}` +
+      `&page_size=10&key=${encodeURIComponent(key)}`;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) {
+      console.log(`tencentPlaceSearch: HTTP ${res.status} query=${query}`);
+      return [];
+    }
+    const data = (await res.json()) as {
+      status?: unknown;
+      message?: unknown;
+      data?: unknown;
+    };
+    if (data.status !== 0) {
+      console.log(
+        `tencentPlaceSearch: status=${String(data.status)} message=${String(data.message ?? "")} query=${query}`,
+      );
+      return [];
+    }
+    const rows = Array.isArray(data.data) ? data.data : [];
+    const out: FindPlaceCandidate[] = [];
+    for (const r of rows) {
+      if (!r || typeof r !== "object") continue;
+      const row = r as {
+        title?: unknown;
+        address?: unknown;
+        location?: { lat?: unknown; lng?: unknown };
+      };
+      const name = typeof row.title === "string" ? row.title.trim() : "";
+      const lat = Number(row.location?.lat);
+      const lng = Number(row.location?.lng);
+      if (!name || !Number.isFinite(lat) || !Number.isFinite(lng) || lat === 0 || lng === 0) continue;
+      const wgs = gcj02ToWgs84(lng, lat);
+      const addr = typeof row.address === "string" ? row.address.trim() : "";
+      out.push({ name, address: addr || name, lat: wgs.lat, lng: wgs.lng, source: "tencent" });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 장소 검색 진입점: TENCENT_KEY가 있으면 텐센트를 먼저 부르고,
+// 결과가 없을 때만 Baidu로 넘어간다. Baidu는 일시 오류·차단에
+// 대비해 짧게 한 번 재시도한다.
+async function placeSearch(query: string): Promise<FindPlaceCandidate[]> {
+  if (Deno.env.get("TENCENT_KEY")?.trim()) {
+    const hits = await tencentPlaceSearch(query);
+    if (hits.length > 0) return hits;
+  }
+  let hits = await baiduPlaceSearch(query);
+  if (hits.length === 0) {
+    await new Promise((r) => setTimeout(r, 600));
+    hits = await baiduPlaceSearch(query);
+  }
+  return hits;
+}
+
 // find-places 본체: 쿼리를 최대 4개까지 순서대로 검색하고, 같은
 // 이름+좌표 후보는 한 번만 남긴다.
 async function findPlaces(queries: string[]): Promise<FindPlaceCandidate[]> {
   const seen = new Set<string>();
   const out: FindPlaceCandidate[] = [];
   for (const q of queries.slice(0, 4)) {
-    const hits = await baiduPlaceSearch(q);
+    const hits = await placeSearch(q);
     for (const h of hits) {
       const key = `${h.name}|${h.lat.toFixed(5)}|${h.lng.toFixed(5)}`;
       if (seen.has(key)) continue;
@@ -2429,7 +2526,7 @@ async function suggestPlaceLocalName(
   return rest;
 }
 
-// resolve-place 본체: Gemini 제안을 Baidu 실측으로 검증한다.
+// resolve-place 본체: Gemini 제안을 지도 실측으로 검증한다.
 // 도시명은 Baidu 쿼리에 쓸 수 있게 중국어 표기로 정규화해서
 // 코어에 넘긴다(Gemini 프롬프트에도 그대로 쓰인다).
 // 검증된 후보에는 find-places와 마찬가지로 영어 이름(name_en)과
@@ -2441,7 +2538,7 @@ async function resolvePlace(name: string, city?: string) {
     name,
     queryCity,
     suggestPlaceLocalName,
-    baiduPlaceSearch,
+    placeSearch,
   ) as { ok: boolean; candidates?: FindPlaceCandidate[] };
   if (result.ok && Array.isArray(result.candidates)) {
     result.candidates = await addEnglishNames(result.candidates);
