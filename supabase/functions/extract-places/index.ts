@@ -1717,6 +1717,40 @@ async function tencentPlaceSearch(query: string): Promise<FindPlaceCandidate[]> 
   }
 }
 
+// 텐센트 주소→좌표 변환(지오코딩). 장소 검색(하루 200회)과
+// 달리 일반 WebService 한도(하루 6,000회)를 써서, AI가 주소를
+// 알아낸 장소는 검색을 안 쓰고 좌표만 찍을 수 있다. 좌표는
+// GCJ-02라 변환해서 돌려준다. 실패하면 null.
+async function tencentGeocode(address: string): Promise<{ lat: number; lng: number } | null> {
+  const key = Deno.env.get("TENCENT_KEY")?.trim() ?? "";
+  if (!key || !address) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const url = "https://apis.map.qq.com/ws/geocoder/v1/" +
+      `?address=${encodeURIComponent(address)}&key=${encodeURIComponent(key)}`;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      status?: unknown;
+      result?: { location?: { lat?: unknown; lng?: unknown } };
+    };
+    if (data.status !== 0) {
+      console.log(`tencentGeocode: status=${String(data.status)} address=${address}`);
+      return null;
+    }
+    const lat = Number(data.result?.location?.lat);
+    const lng = Number(data.result?.location?.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat === 0 || lng === 0) return null;
+    const wgs = gcj02ToWgs84(lng, lat);
+    return { lat: wgs.lat, lng: wgs.lng };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // 장소 검색 진입점: TENCENT_KEY가 있으면 텐센트를 먼저 부르고,
 // 결과가 없을 때만 Baidu로 넘어간다. 텐센트 하루 한도가 작아서
 // (개발자 정보 등록 전에는 특히) 같은 쿼리는 함수 인스턴스
@@ -1748,6 +1782,63 @@ async function placeSearch(query: string): Promise<FindPlaceCandidate[]> {
     placeSearchCache.set(query, { at: Date.now(), hits });
   }
   return hits;
+}
+
+// === 찾은 장소 DB 캐시 (place_cache 테이블) ===
+// 한 번 찾은 검색 결과를 Supabase 테이블에 쌓아, 같은 검색이
+// 다시 오면 지도 API를 부르지 않는다. 테이블이 아직 없거나
+// 키가 없으면 조용히 건너뛴다(캐시 때문에 검색이 실패하면
+// 안 된다). 보관 기간은 30일.
+const PLACE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function placeCacheConfig(): { url: string; key: string } | null {
+  const url = Deno.env.get("SUPABASE_URL")?.trim() ?? "";
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")?.trim() ?? "";
+  if (!url || !key) return null;
+  return { url, key };
+}
+
+async function placeCacheGet(cacheKey: string): Promise<FindPlaceCandidate[] | null> {
+  const cfg = placeCacheConfig();
+  if (!cfg) return null;
+  try {
+    const res = await fetch(
+      `${cfg.url}/rest/v1/place_cache?cache_key=eq.${encodeURIComponent(cacheKey)}&select=candidates,created_at`,
+      { headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` } },
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ candidates?: unknown; created_at?: unknown }>;
+    const row = Array.isArray(rows) ? rows[0] : null;
+    if (!row || !Array.isArray(row.candidates)) return null;
+    const at = Date.parse(String(row.created_at ?? ""));
+    if (!Number.isFinite(at) || Date.now() - at > PLACE_CACHE_TTL_MS) return null;
+    return row.candidates as FindPlaceCandidate[];
+  } catch {
+    return null;
+  }
+}
+
+async function placeCachePut(cacheKey: string, candidates: FindPlaceCandidate[]): Promise<void> {
+  const cfg = placeCacheConfig();
+  if (!cfg) return;
+  try {
+    await fetch(`${cfg.url}/rest/v1/place_cache?on_conflict=cache_key`, {
+      method: "POST",
+      headers: {
+        apikey: cfg.key,
+        Authorization: `Bearer ${cfg.key}`,
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates",
+      },
+      body: JSON.stringify({
+        cache_key: cacheKey,
+        candidates,
+        created_at: new Date().toISOString(),
+      }),
+    });
+  } catch {
+    // 캐시 저장은 부가 기능이라 실패해도 무시한다.
+  }
 }
 
 // find-places 본체: 쿼리를 최대 4개까지 순서대로 검색하고, 같은
@@ -2247,7 +2338,7 @@ function isLandmarkOnlySuggestion(inputName, suggestion) {
 // 먼저 검증된 추측이 있으면 뒤 추측은 더 조회하지 않는다.
 // 단, 입력이 가게·브랜드인데 제안이 일반 지명뿐인 경우는 그
 // 제안을 건너뛴다(지명 답변 차단, isLandmarkOnlySuggestion).
-async function resolvePlaceCore(name, city, suggest, search) {
+async function resolvePlaceCore(name, city, suggest, search, geocode) {
   const outcome = await suggest(name, city);
   if (!outcome || outcome.status !== "ok") {
     const status = outcome?.status ?? "error";
@@ -2324,6 +2415,37 @@ async function resolvePlaceCore(name, city, suggest, search) {
       },
       candidates: [poi],
     };
+  }
+  // 마지막 수단: 이름 검증은 실패했지만 제안에 도로명+번지가
+  // 있는 구체적인 주소가 있으면, 장소 검색을 더 쓰지 않고
+  // 주소→좌표 변환(한도가 큰 쪽)으로 좌표만 찍어 후보로 낸다.
+  // 주소가 실제로 존재하는 것만 확인된 후보라, 이름은 AI 제안
+  // 그대로 실린다(사용자가 골라서 확정하는 기존 흐름과 같다).
+  if (typeof geocode === "function") {
+    for (const sug of suggestions) {
+      if (!sug.address || !addressRoadToken(sug.address)) continue;
+      const addr = sug.address.includes("市") || !city
+        ? sug.address
+        : `${city}市${sug.address}`;
+      const point = await geocode(addr);
+      if (point) {
+        return {
+          ok: true,
+          resolved: {
+            local_name: sug.local_name,
+            address: sug.address ?? "",
+            english_name: sug.english_name ?? "",
+          },
+          candidates: [{
+            name: sug.local_name,
+            address: sug.address,
+            lat: point.lat,
+            lng: point.lng,
+            source: "tencent",
+          }],
+        };
+      }
+    }
   }
   return {
     ok: false,
@@ -2598,6 +2720,7 @@ async function resolvePlace(name: string, city?: string) {
     queryCity,
     suggestPlaceLocalName,
     placeSearch,
+    tencentGeocode,
   ) as { ok: boolean; candidates?: FindPlaceCandidate[] };
   if (result.ok && Array.isArray(result.candidates)) {
     result.candidates = await addEnglishNames(result.candidates);
@@ -2649,6 +2772,12 @@ Deno.serve(async (req: Request) => {
         400,
       );
     }
+    // DB 캐시에 같은 검색이 있으면 지도 API를 부르지 않는다.
+    const cacheKey = queries.join("|");
+    const cached = await placeCacheGet(cacheKey);
+    if (cached) {
+      return jsonResponse({ ok: true, candidates: cached, diag: { cache: "db" } });
+    }
     lastTencentDiag = null;
     lastBaiduDiag = null;
     const found = await findPlaces(queries);
@@ -2656,6 +2785,9 @@ Deno.serve(async (req: Request) => {
     // 배치 번역으로 붙인다. 번역 실패 시에는 두 필드 없이 기존과
     // 동일하게 반환된다.
     const candidates = await addEnglishNames(found);
+    if (candidates.length > 0) {
+      await placeCachePut(cacheKey, candidates);
+    }
     return jsonResponse({
       ok: true,
       candidates,
