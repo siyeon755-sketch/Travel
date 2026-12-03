@@ -762,6 +762,10 @@ type PlaceCandidate = {
   name: string;
   likely?: boolean;
   category?: string;
+  // 게시물 글에 그 장소의 주소가 적혀 있었으면 원문 그대로.
+  // 위치 찾기에서 장소 검색 대신 주소→좌표 변환으로 바로
+  // 찍기 위한 재료라, 없으면 비워 둔다.
+  address?: string;
 };
 
 // AI 추출 시도 결과 구분. "ok"면 AI가 후보를 뽑은 것이고, 나머지는
@@ -879,7 +883,8 @@ const AI_PROMPT_PREFIX =
 외국 장소 이름을 한국어로 음역한 표기(예: 디안뉴 훠궈 인민광장점)도 실제 장소 이름으로 보고 포함해라.
 중국어 이름에 한국어/영어 병기가 있으면 "한국어명(중국어명)"처럼 함께 적어라.
 category_guess는 다음 중 하나로 골라라: 음료, 식사, 디저트, 카페, 쇼핑, 관광, 명소, 숙소, 교통, 기타.
-설명 없이 JSON 배열만 출력해라. 형식: [{"name": "장소 이름", "category_guess": "식사"}]
+글에 그 장소의 주소가 적혀 있으면 address에 원문 그대로 적어라(예: "上海市长宁区愚园路1107号"). 주소가 없으면 address는 빈 문자열로 둬라.
+설명 없이 JSON 배열만 출력해라. 형식: [{"name": "장소 이름", "category_guess": "식사", "address": ""}]
 장소가 없으면 빈 배열 []을 출력해라. 최대 15개까지만 뽑아라.
 
 [게시물 텍스트]
@@ -1042,12 +1047,14 @@ async function attemptExtractPlacesWithAi(
       const key = name.replace(/\s+/g, "").toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
+      const rawAddr = (item as { address?: unknown })?.address;
       out.push({
         name,
         likely: true,
         category: normalizeCategory(
           (item as { category_guess?: unknown })?.category_guess,
         ),
+        address: typeof rawAddr === "string" ? rawAddr.trim().slice(0, 120) : "",
       });
       if (out.length >= AI_MAX_CANDIDATES) break;
     }
@@ -1841,6 +1848,64 @@ async function placeCachePut(cacheKey: string, candidates: FindPlaceCandidate[])
   }
 }
 
+// === resolve-place DB 캐시 ===
+// find-places에는 place_cache가 붙어 있지만 resolve-place에는
+// 없었다. 그래서 한글 이름 검색은 성공한 장소도 다시 찾을 때마다
+// 텐센트 검색을 최대 6회(제안 3개 × 이름·주소 쿼리)까지 다시
+// 불렀다. 같은 place_cache 테이블을 쓰되, resolved 정보까지
+// 함께 보관해야 해서 candidates 칸에 { resolved, candidates }
+// 하나를 통째로 넣어 둔다. 지오코딩 폴백 결과(verified가
+// 아님)는 여기서 저장하지 않는다.
+async function resolveCacheGet(
+  cacheKey: string,
+): Promise<{ resolved: unknown; candidates: FindPlaceCandidate[] } | null> {
+  const cfg = placeCacheConfig();
+  if (!cfg) return null;
+  try {
+    const res = await fetch(
+      `${cfg.url}/rest/v1/place_cache?cache_key=eq.${encodeURIComponent(cacheKey)}&select=candidates,created_at`,
+      { headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` } },
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ candidates?: unknown; created_at?: unknown }>;
+    const row = Array.isArray(rows) ? rows[0] : null;
+    if (!row || !Array.isArray(row.candidates)) return null;
+    const at = Date.parse(String(row.created_at ?? ""));
+    if (!Number.isFinite(at) || Date.now() - at > PLACE_CACHE_TTL_MS) return null;
+    const wrapped = row.candidates[0] as { resolved?: unknown; candidates?: unknown } | null;
+    if (!wrapped || typeof wrapped !== "object" || !Array.isArray(wrapped.candidates)) return null;
+    return { resolved: wrapped.resolved, candidates: wrapped.candidates as FindPlaceCandidate[] };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCachePut(
+  cacheKey: string,
+  value: { resolved: unknown; candidates: FindPlaceCandidate[] },
+): Promise<void> {
+  const cfg = placeCacheConfig();
+  if (!cfg) return;
+  try {
+    await fetch(`${cfg.url}/rest/v1/place_cache?on_conflict=cache_key`, {
+      method: "POST",
+      headers: {
+        apikey: cfg.key,
+        Authorization: `Bearer ${cfg.key}`,
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates",
+      },
+      body: JSON.stringify({
+        cache_key: cacheKey,
+        candidates: [value],
+        created_at: new Date().toISOString(),
+      }),
+    });
+  } catch {
+    // 캐시 저장은 부가 기능이라 실패해도 무시한다.
+  }
+}
+
 // find-places 본체: 쿼리를 최대 4개까지 순서대로 검색하고, 같은
 // 이름+좌표 후보는 한 번만 남긴다.
 async function findPlaces(queries: string[]): Promise<FindPlaceCandidate[]> {
@@ -2395,6 +2460,8 @@ async function resolvePlaceCore(name, city, suggest, search, geocode) {
     if (nameMatches.length > 0) {
       return {
         ok: true,
+        // 이름 일치로 검증된 후보라 DB 캐시 대상이다.
+        verified: true,
         resolved: {
           local_name: sug.local_name,
           address: sug.address ?? "",
@@ -2408,6 +2475,8 @@ async function resolvePlaceCore(name, city, suggest, search, geocode) {
     const poi = buildingFallback.poi;
     return {
       ok: true,
+      // 실제 검색에서 나온 건물 POI라 DB 캐시 대상이다.
+      verified: true,
       resolved: {
         local_name: corePlaceName(poi.name) || String(poi.name ?? ""),
         address: String(poi.address ?? ""),
@@ -2431,6 +2500,10 @@ async function resolvePlaceCore(name, city, suggest, search, geocode) {
       if (point) {
         return {
           ok: true,
+          // 주소만 확인된 후보라 DB 캐시 대상이 아니다. 주소가
+          // 존재해도 그게 가게인지는 못 가려서(새턴버드가 회사
+          // 사무실 주소로 찍힌 사례) 잘못된 좌표를 굳히면 안 된다.
+          verified: false,
           resolved: {
             local_name: sug.local_name,
             address: sug.address ?? "",
@@ -2721,7 +2794,12 @@ async function resolvePlace(name: string, city?: string) {
     suggestPlaceLocalName,
     placeSearch,
     tencentGeocode,
-  ) as { ok: boolean; candidates?: FindPlaceCandidate[] };
+  ) as {
+    ok: boolean;
+    candidates?: FindPlaceCandidate[];
+    verified?: boolean;
+    resolved?: { local_name?: string; address?: string; english_name?: string };
+  };
   if (result.ok && Array.isArray(result.candidates)) {
     result.candidates = await addEnglishNames(result.candidates);
   }
@@ -2795,6 +2873,33 @@ Deno.serve(async (req: Request) => {
     });
   }
 
+  // 주소→좌표 모드: action이 "geocode-place"면 이름 검색을 하지
+  // 않고 주소 문자열을 좌표로만 바꾼다. 링크 글에 적혀 있던 주소
+  // 처럼 출처가 분명한 주소를 찍을 때 쓴다(장소 검색 한도와
+  // 별개인 지오코딩 한도를 쓴다).
+  if (body?.action === "geocode-place") {
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const address = typeof body.address === "string" ? body.address.trim() : "";
+    if (!address) {
+      return jsonResponse(
+        { ok: false, reason: "변환할 주소(address)가 필요합니다." },
+        400,
+      );
+    }
+    const point = await tencentGeocode(address);
+    if (!point) {
+      return jsonResponse({ ok: true, candidates: [] });
+    }
+    const candidates = await addEnglishNames([{
+      name: name || address,
+      address,
+      lat: point.lat,
+      lng: point.lng,
+      source: "tencent" as const,
+    }]);
+    return jsonResponse({ ok: true, candidates });
+  }
+
   // 이름 해석 모드: action이 "resolve-place"면 한글 이름만으로
   // 중국 장소를 찾는다. Gemini가 현지 이름을 제안하고 Baidu
   // 실측으로 검증된 후보만 돌려주므로, 이 경로도 사용자가 준
@@ -2808,7 +2913,30 @@ Deno.serve(async (req: Request) => {
       );
     }
     const city = typeof body.city === "string" ? body.city.trim() : "";
+    // DB 캐시에 검증까지 마친 같은 한글 이름 검색이 있으면 지도
+    // API를 부르지 않고 그대로 돌려준다.
+    const resolveCacheKey = `resolve-place|${name}|${city}`;
+    const cachedResolve = await resolveCacheGet(resolveCacheKey);
+    if (cachedResolve) {
+      return jsonResponse({
+        ok: true,
+        resolved: cachedResolve.resolved,
+        candidates: cachedResolve.candidates,
+        diag: { cache: "db" },
+      });
+    }
     const result = await resolvePlace(name, city || undefined);
+    // 이름 검증까지 마친 결과만 캐시한다. 지오코딩 폴백 결과는
+    // verified가 아니라 저장하지 않는다.
+    if (
+      result.ok && result.verified && Array.isArray(result.candidates) &&
+      result.candidates.length > 0
+    ) {
+      await resolveCachePut(resolveCacheKey, {
+        resolved: result.resolved,
+        candidates: result.candidates,
+      });
+    }
     return jsonResponse(result);
   }
 
