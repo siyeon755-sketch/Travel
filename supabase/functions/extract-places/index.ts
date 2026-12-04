@@ -2844,6 +2844,150 @@ async function resolvePlace(name: string, city?: string) {
   return result;
 }
 
+// === 브랜드 지점 목록 (웹 기반) ===
+// 중국 브랜드의 지점은 지도 API 대신 웹 글(지점 안내·모음 글)에
+// 이름과 주소가 텍스트로 정리돼 있는 경우가 많다. Gemini
+// 그라운딩으로 그 목록을 받아 오고, 좌표는 앱 쪽에서 몰·건물
+// 이름으로 Nominatim에 찍는다(몰 단위 위치는 OSM에도 많다).
+type BranchInfo = {
+  name: string;
+  address: string;
+  mall: string;
+  name_en?: string;
+  name_ko?: string;
+};
+
+function buildBranchesPrompt(brand: string, city?: string): string {
+  return `너는 중국 현지 브랜드의 지점을 찾는 도우미다.
+웹 검색으로 ${city ?? "해당 도시"}에 있는 "${brand}"의 실제 지점을 최대 8개까지 찾아라.
+각 지점마다 다음을 적어라.
+- name: 중국어 정식 지점명 (예: "点都德(中海环宇荟店)")
+- address: 중국어 주소 (아는 만큼만, 모르면 빈 문자열)
+- mall: 그 지점이 들어 있는 쇼핑몰·건물·랜드마크 이름 (예: "中海环宇荟"). 독립 매장이면 빈 문자열.
+실제로 존재가 확인되는 지점만 제시해라. 모르겠으면 branches를 빈 배열로 답해라.
+설명 없이 JSON 객체 하나만 출력해라. 형식: {"branches": [{"name": "点都德(中海环宇荟店)", "address": "上海市黄浦区黄陂南路838弄", "mall": "中海环宇荟"}]}
+
+[브랜드]
+${brand}${city ? `\n도시: ${city}` : ""}`;
+}
+
+function parseBranchesText(text: string): BranchInfo[] | null {
+  const raw = String(text ?? "").trim();
+  if (!raw) return null;
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch { /* 아래 폴백으로 */ }
+  if (!parsed || typeof parsed !== "object") {
+    const start = raw.indexOf("{");
+    const end = raw.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        parsed = JSON.parse(raw.slice(start, end + 1));
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const list = Array.isArray(parsed)
+    ? parsed
+    : (parsed as { branches?: unknown }).branches;
+  if (!Array.isArray(list)) return null;
+  const clean = (v: unknown) =>
+    typeof v === "string" ? v.trim().slice(0, 200) : "";
+  const out: BranchInfo[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const name = clean((item as { name?: unknown }).name);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      address: clean((item as { address?: unknown }).address),
+      mall: clean((item as { mall?: unknown }).mall),
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+async function attemptFindBranches(
+  brand: string,
+  city: string | undefined,
+  apiKey: string,
+  useGrounding: boolean,
+): Promise<BranchInfo[] | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
+  try {
+    const requestBody: Record<string, unknown> = {
+      contents: [{ parts: [{ text: buildBranchesPrompt(brand, city) }] }],
+      generationConfig: {
+        thinkingConfig: { thinkingLevel: "LOW" },
+        maxOutputTokens: 2048,
+        ...(useGrounding ? {} : { responseMimeType: "application/json" }),
+      },
+    };
+    if (useGrounding) {
+      requestBody.tools = [{ google_search: {} }];
+    }
+    const res = await fetch(geminiEndpoint(), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(requestBody),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      candidates?: { content?: { parts?: { text?: unknown }[] } }[];
+    };
+    const parts = data?.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(parts)) return null;
+    const textOut = parts
+      .map((p) => (typeof p?.text === "string" ? p.text : ""))
+      .join("");
+    return parseBranchesText(textOut);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 지점 목록 본체: 그라운딩으로 먼저 시도하고, 실패하면
+// 그라운딩 없이 한 번 더 시도한다.
+async function findBranchesList(
+  brand: string,
+  city?: string,
+): Promise<BranchInfo[]> {
+  const apiKey = geminiApiKey();
+  if (!apiKey) return [];
+  let branches = await attemptFindBranches(brand, city, apiKey, true);
+  if (!branches || branches.length === 0) {
+    branches = await attemptFindBranches(brand, city, apiKey, false);
+  }
+  if (!branches || branches.length === 0) return [];
+  // 지점 이름에도 한국어·영어 이름을 붙인다(좌표는 앱이 붙이므로
+  // 여기서는 이름 번역만 빌린다).
+  const named = await addEnglishNames(branches.map((b) => ({
+    name: b.name,
+    address: b.address,
+    lat: 0,
+    lng: 0,
+    source: "tencent" as const,
+  })));
+  return branches.map((b, i) => ({
+    ...b,
+    name_en: named[i]?.name_en,
+    name_ko: named[i]?.name_ko,
+  }));
+}
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -2937,6 +3081,22 @@ Deno.serve(async (req: Request) => {
       source: "tencent" as const,
     }]);
     return jsonResponse({ ok: true, candidates });
+  }
+
+  // 지점 목록 모드: action이 "find-branches"면 브랜드의 지점
+  // 목록(이름·주소·몰 이름)을 웹 기반으로 받아 온다. 좌표는
+  // 붙이지 않는다(앱이 몰 이름으로 Nominatim에 찍는다).
+  if (body?.action === "find-branches") {
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return jsonResponse(
+        { ok: false, reason: "브랜드 이름(name)이 필요합니다." },
+        400,
+      );
+    }
+    const city = typeof body.city === "string" ? body.city.trim() : "";
+    const branches = await findBranchesList(name, baiduCityName(city));
+    return jsonResponse({ ok: true, branches });
   }
 
   // 이름 해석 모드: action이 "resolve-place"면 한글 이름만으로

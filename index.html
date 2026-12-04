@@ -3023,6 +3023,69 @@ async function addPlaceToDay(placeId, day) {
   await loadTripData();
 }
 
+// 웹 지점 목록 + 몰 위치로 지점 후보를 만든다 (중국 여행 전용).
+// Edge Function이 웹 글에서 브랜드 지점 목록(이름·주소·몰 이름)을
+// 받아 오면, 몰·건물 이름으로 Nominatim에 찍는다. 몰 단위 장소는
+// OSM에도 많아서 지도 API 한도와 무관하게 동작한다. 좌표는 몰
+// 위치이고 주소 표시는 지점 주소를 쓴다(몰 안 매장은 몰 건물로
+// 연결한다는 기존 규칙과 같다).
+async function findBranchesViaWeb(place) {
+  const cityEntry = geoTripCity();
+  const cityName = cityEntry
+    ? (cityEntry.keys.find(k => /\p{Script=Hangul}/u.test(k)) || cityEntry.keys[0] || '')
+    : '';
+  const cityZh = cityEntry
+    ? (cityEntry.tokens.find(t => /[\u4e00-\u9fff]/.test(t)) || '')
+    : '';
+  let data;
+  try {
+    const res = await sb.functions.invoke('extract-places', {
+      body: { action: 'find-branches', name: place.name, city: cityName },
+    });
+    if (res.error) return [];
+    data = res.data;
+  } catch {
+    return [];
+  }
+  if (!data || data.ok !== true || !Array.isArray(data.branches)) return [];
+  const ctx = geoHitCtx(place);
+  const byKey = new Map();
+  for (const b of data.branches.slice(0, 8)) {
+    const branchName = String(b.name || '').trim();
+    if (!branchName) continue;
+    let pinName = String(b.mall || '').trim();
+    if (!pinName) {
+      const m = branchName.match(/[（(]([^）)]+)[）)]/);
+      if (m) pinName = m[1].replace(/(店|점)$/, '').trim();
+    }
+    if (!pinName) continue;
+    let hits = [];
+    try { hits = await nominatimSearch(cityZh ? `${pinName} ${cityZh}` : pinName); } catch { hits = []; }
+    for (const h of hits) {
+      const lat = Number(h.lat);
+      const lng = Number(h.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      if (!geoPassesCity(h, ctx.city)) continue;
+      const distKm = ctx.hotel ? haversineKm(ctx.hotel.lat, ctx.hotel.lng, lat, lng) : null;
+      if (distKm != null && distKm > 60) continue;
+      const key = lat.toFixed(5) + ',' + lng.toFixed(5);
+      if (byKey.has(key)) break;
+      byKey.set(key, {
+        name: branchName,
+        nameEn: String(b.name_en || '').trim(),
+        nameKo: String(b.name_ko || '').trim(),
+        address: String(b.address || '').trim(),
+        region: geoRegionLabel(h),
+        lat, lng, score: 0.7,
+        distanceKm: ctx.selfIsHotel ? null : distKm,
+        sortDistKm: distKm,
+      });
+      break;
+    }
+  }
+  return geoSortCands([...byKey.values()], ctx.hotel);
+}
+
 // 브랜드 지점 추천 실행: 후보를 찾기만 하고, 확정 전에는 아무것도 저장하지 않는다.
 async function startBrandSearch(placeId) {
   const place = state.places.find(p => p.id === placeId);
@@ -3033,7 +3096,13 @@ async function startBrandSearch(placeId) {
   routeState.recs[placeId] = { status: 'searching', modeDay };
   renderRoute();
   let cands = [];
-  try { cands = await findGeoCandidates(place, 4); } catch { cands = []; }
+  // 중국 여행이면 웹 지점 목록 + 몰 위치 방식을 먼저 쓴다.
+  if (geoTripIsChina()) {
+    try { cands = await findBranchesViaWeb(place); } catch { cands = []; }
+  }
+  if (!cands.length) {
+    try { cands = await findGeoCandidates(place, 4); } catch { cands = []; }
+  }
   // 이름 후보가 없으면 한글 이름을 AI로 해석해 찾는 폴백도 시도한다
   // (장소 카드 검색과 같은 경로. 중국 여행 + 한글 이름일 때만 동작하고,
   //  resolve 후보는 여러 지점을 포함하므로 아래 동선 계산을 그대로 탄다).
