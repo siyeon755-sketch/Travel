@@ -602,13 +602,19 @@ function titleSafetyNetCandidate(rawTitle) {
       };
     }
   }
-  const parenRe = /([가-힣][가-힣A-Za-z0-9]*)\(([^)]*[一-鿿][^)]*)\)/g;
+  // 괄호는 반각·전각 모두 허용하고, 제목에 섞인 HTML 엔티티
+  // (&middot; 등)는 이름에 넣기 전에 풀어 둔다.
+  const parenRe = /([가-힣][가-힣A-Za-z0-9]*)[(\uFF08]([^)\uFF09]*[一-鿿][^)\uFF09]*)[)\uFF09]/g;
   let m;
   while ((m = parenRe.exec(title)) !== null) {
     const ko = m[1].trim();
     if (/(로|역|거리|길|루|동)$/.test(ko)) continue;
     if (TITLE_GENERIC_PHRASES.some((w) => ko.includes(w))) continue;
-    const name = `${ko}(${m[2].trim()})`;
+    const inner = m[2].trim()
+      .replace(/&middot;/g, "·")
+      .replace(/&[a-z]+;/g, "")
+      .trim();
+    const name = `${ko}(${inner})`;
     if (!isValidCandidate(name)) continue;
     return {
       name,
