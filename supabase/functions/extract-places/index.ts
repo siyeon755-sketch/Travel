@@ -575,6 +575,12 @@ function guessTitleCandidateCategory(name) {
 //   1) 첫 절만 취한다 (쉼표·가운뎃점·대시·세로줄 앞부분)
 //   2) 도시/지역 접두를 벗긴다
 //   3) 장소 접미사로 끝나거나 강한 접미사를 포함할 때만 인정한다
+//   4) 그래도 없으면 제목 전체에서 "한글명(중국어 병기)" 패턴을
+//      찾는다. 시리즈 제목이 첫 절을 차지하는 블로그에서 주제
+//      장소가 뒤쪽 절에 있는 경우(예: "… @위위안루(愚园路)
+//      새턴버드(SATURNBIRD·三顿半) 플래그십 스토어")를 위한
+//      폴백이다. 도로·역 이름(로·역·거리 등으로 끝나는 것)은
+//      AI가 잘 뽑으므로 건너뛰고 가게·브랜드 형태만 잡는다.
 function titleSafetyNetCandidate(rawTitle) {
   const title = String(rawTitle ?? "").trim();
   if (!title) return null;
@@ -584,17 +590,33 @@ function titleSafetyNetCandidate(rawTitle) {
     if (!city) break;
     head = head.slice(city.length).trim();
   }
-  if (!head) return null;
-  if (TITLE_GENERIC_PHRASES.some((w) => head.includes(w))) return null;
-  if (!isValidCandidate(head)) return null;
-  const placeLike = TITLE_PLACE_SUFFIXES.some((s) => head.endsWith(s)) ||
-    TITLE_STRONG_SUFFIXES.some((s) => head.includes(s));
-  if (!placeLike) return null;
-  return {
-    name: head,
-    likely: true,
-    category: guessTitleCandidateCategory(head),
-  };
+  if (head && !TITLE_GENERIC_PHRASES.some((w) => head.includes(w)) &&
+    isValidCandidate(head)) {
+    const placeLike = TITLE_PLACE_SUFFIXES.some((s) => head.endsWith(s)) ||
+      TITLE_STRONG_SUFFIXES.some((s) => head.includes(s));
+    if (placeLike) {
+      return {
+        name: head,
+        likely: true,
+        category: guessTitleCandidateCategory(head),
+      };
+    }
+  }
+  const parenRe = /([가-힣][가-힣A-Za-z0-9]*)\(([^)]*[一-鿿][^)]*)\)/g;
+  let m;
+  while ((m = parenRe.exec(title)) !== null) {
+    const ko = m[1].trim();
+    if (/(로|역|거리|길|루|동)$/.test(ko)) continue;
+    if (TITLE_GENERIC_PHRASES.some((w) => ko.includes(w))) continue;
+    const name = `${ko}(${m[2].trim()})`;
+    if (!isValidCandidate(name)) continue;
+    return {
+      name,
+      likely: true,
+      category: guessTitleCandidateCategory(name),
+    };
+  }
+  return null;
 }
 
 // === SSRF 방지: 허용 사이트 제한 ===
@@ -1728,6 +1750,8 @@ async function tencentPlaceSearch(query: string): Promise<FindPlaceCandidate[]> 
 // 달리 일반 WebService 한도(하루 6,000회)를 써서, AI가 주소를
 // 알아낸 장소는 검색을 안 쓰고 좌표만 찍을 수 있다. 좌표는
 // GCJ-02라 변환해서 돌려준다. 실패하면 null.
+let lastGeocodeDiag: { status: unknown; message: string } | null = null;
+
 async function tencentGeocode(address: string): Promise<{ lat: number; lng: number } | null> {
   const key = Deno.env.get("TENCENT_KEY")?.trim() ?? "";
   if (!key || !address) return null;
@@ -1737,10 +1761,18 @@ async function tencentGeocode(address: string): Promise<{ lat: number; lng: numb
     const url = "https://apis.map.qq.com/ws/geocoder/v1/" +
       `?address=${encodeURIComponent(address)}&key=${encodeURIComponent(key)}`;
     const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      lastGeocodeDiag = { status: `http_${res.status}`, message: "" };
+      return null;
+    }
     const data = (await res.json()) as {
       status?: unknown;
+      message?: unknown;
       result?: { location?: { lat?: unknown; lng?: unknown } };
+    };
+    lastGeocodeDiag = {
+      status: data.status ?? null,
+      message: typeof data.message === "string" ? data.message : "",
     };
     if (data.status !== 0) {
       console.log(`tencentGeocode: status=${String(data.status)} address=${address}`);
@@ -2886,9 +2918,10 @@ Deno.serve(async (req: Request) => {
         400,
       );
     }
+    lastGeocodeDiag = null;
     const point = await tencentGeocode(address);
     if (!point) {
-      return jsonResponse({ ok: true, candidates: [] });
+      return jsonResponse({ ok: true, candidates: [], diag: { geocode: lastGeocodeDiag } });
     }
     const candidates = await addEnglishNames([{
       name: name || address,
